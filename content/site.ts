@@ -1,7 +1,7 @@
 export const site = {
   name: "Uyer Management",
   legalName: "Uyer Management Holding LLC-FZ",
-  url: "https://www.uyermanagement.com",
+  url: "https://uyermanagement.com",
   address: {
     street: "Meydan Grandstand, 6th Floor, Meydan Road",
     area: "Nad Al Sheba",

@@ -15,7 +15,7 @@ const body = Montserrat({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://www.uyermanagement.com"),
+  metadataBase: new URL(site.url),
   title: {
     default: "Uyer Management – Personalvermittlung für Gebäudereinigung",
     template: "%s | Uyer Management",
