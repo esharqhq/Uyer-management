@@ -1,21 +1,15 @@
 import { NextResponse } from "next/server";
 import { applySchema, APPLY_DOCS } from "@/lib/schemas";
 import { sendMail } from "@/lib/email";
-import { getSupabaseAdmin, SUPABASE_BUCKET } from "@/lib/supabase-server";
+import { createDownloadLink, deleteDocuments, LINK_DAYS, readDocument } from "@/lib/doc-storage";
 
 function esc(s: string) {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-// File extension per accepted MIME type, for tidy attachment names.
-const EXT: Record<string, string> = {
-  "application/pdf": "pdf",
-  "image/jpeg": "jpg",
-  "image/png": "png",
-};
-
-// Resend caps a single email at ~40 MB total. Stay safely under it.
-const MAX_TOTAL_ATTACHMENT_BYTES = 38 * 1024 * 1024;
+// Resend caps an email at 40 MB AFTER base64 encoding (+33 %), so the raw
+// files must stay below roughly 29 MB. Anything beyond goes out as a link.
+const MAX_TOTAL_ATTACHMENT_BYTES = 28 * 1024 * 1024;
 
 const DOC_BY_KEY = new Map<string, (typeof APPLY_DOCS)[number]>(
   APPLY_DOCS.map((d) => [d.key, d]),
@@ -34,9 +28,22 @@ function slugify(s: string) {
   );
 }
 
+// A cleanup failure must never change the outcome of a submission; the files
+// expire on their own anyway.
+async function cleanUp(paths: string[]) {
+  if (!paths.length) return;
+  try {
+    await deleteDocuments(paths);
+  } catch (err) {
+    console.error("[apply] cleanup failed:", err);
+  }
+}
+
 type Body = {
   submissionId?: string;
   uploads?: { docKey?: string; path?: string }[];
+  /** Documents the applicant picked but the browser could not upload. */
+  failedDocs?: string[];
 } & Record<string, unknown>;
 
 export async function POST(req: Request) {
@@ -74,18 +81,31 @@ export async function POST(req: Request) {
     errors.push("Ungültige Anfrage.");
   }
 
-  // Every uploaded path must live under this submission's folder — guards
-  // against a client pointing us at another applicant's files. All documents
-  // are optional, so an empty list is a valid application.
-  const paths: string[] = [];
+  // Every path must be exactly what upload-url issues for this submission —
+  // guards against a client pointing us at another applicant's files. All
+  // documents are optional, so an empty list is a valid application.
+  const docs: { key: string; path: string; ext: string }[] = [];
   for (const u of uploads) {
-    const doc = u.docKey ? DOC_BY_KEY.get(u.docKey) : undefined;
-    if (!doc || typeof u.path !== "string" || !u.path.startsWith(`${submissionId}/`)) {
+    const key = u?.docKey;
+    const name =
+      key && DOC_BY_KEY.has(key) && typeof u.path === "string" &&
+      u.path.startsWith(`${submissionId}/${key}-`)
+        ? u.path.slice(`${submissionId}/${key}-`.length)
+        : "";
+    const match = /^[a-z0-9-]+\.(pdf|jpe?g|png)$/.exec(name);
+    if (!match || docs.some((d) => d.key === key)) {
       errors.push("Ungültiges Dokument.");
       continue;
     }
-    paths.push(u.path);
+    docs.push({ key: key!, path: u.path!, ext: match[1] });
   }
+
+  // Document keys that did not make it — named in the email and to the applicant.
+  const missing = new Set<string>(
+    (Array.isArray(body.failedDocs) ? body.failedDocs : []).filter((k) =>
+      DOC_BY_KEY.has(k),
+    ),
+  );
 
   if (errors.length || !parsed.success) {
     return NextResponse.json({ ok: false, errors }, { status: 400 });
@@ -93,44 +113,30 @@ export async function POST(req: Request) {
 
   const d = parsed.data!;
   const nachname = slugify(d.nachname);
-  const supabase = getSupabaseAdmin();
 
-  // ── Download each file from Storage into a Buffer for the email ──────────
+  // ── Read each file for the email. A storage problem must never cost us the
+  // application itself, so an unreadable file is reported, not fatal. ───────
   const attachments: { filename: string; content: Buffer }[] = [];
-  let totalBytes = 0;
-  try {
-    for (const u of uploads) {
-      const doc = DOC_BY_KEY.get(u.docKey!)!;
-      const { data, error } = await supabase.storage
-        .from(SUPABASE_BUCKET)
-        .download(u.path!);
-      if (error || !data) {
-        console.error("[apply] download failed:", error?.message);
-        return NextResponse.json(
-          { ok: false, errors: ["Die hochgeladenen Dateien konnten nicht gelesen werden. Bitte versuchen Sie es erneut."] },
-          { status: 502 },
-        );
+  const links: { label: string; url: string }[] = [];
+  const attachedPaths: string[] = [];
+  let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
+  for (const { key, path, ext } of docs) {
+    const doc = DOC_BY_KEY.get(key)!;
+    try {
+      const content = await readDocument(path, remaining);
+      if (content) {
+        remaining -= content.length;
+        attachments.push({ filename: `${doc.slug}_${nachname}.${ext}`, content });
+        attachedPaths.push(path);
+      } else {
+        links.push({ label: doc.label, url: await createDownloadLink(path) });
       }
-      const buffer = Buffer.from(await data.arrayBuffer());
-      totalBytes += buffer.length;
-      if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-        return NextResponse.json(
-          { ok: false, errors: ["Die Dateien sind insgesamt zu groß (max. ca. 38 MB). Bitte laden Sie kleinere Dateien hoch."] },
-          { status: 400 },
-        );
-      }
-      attachments.push({
-        filename: `${doc.slug}_${nachname}.${EXT[data.type] ?? "bin"}`,
-        content: buffer,
-      });
+    } catch (err) {
+      console.error(`[apply] ${key} could not be delivered:`, err);
+      missing.add(key);
     }
-  } catch (err) {
-    console.error("[apply] storage download threw:", err);
-    return NextResponse.json(
-      { ok: false, errors: ["Die hochgeladenen Dateien konnten nicht gelesen werden. Bitte versuchen Sie es erneut."] },
-      { status: 502 },
-    );
   }
+  const missingDocs = [...missing].map((k) => DOC_BY_KEY.get(k)!.label);
 
   const row = (label: string, value: string) =>
     `<p><b>${label}:</b> ${esc(value || "–")}</p>`;
@@ -150,27 +156,33 @@ export async function POST(req: Request) {
         ${row("Adresse", `${d.strasse}, ${d.plz} ${d.ort}, ${d.land}`)}
         <p><b>Berufserfahrung:</b></p>
         <p>${esc(d.berufserfahrung || "–")}</p>
-        <p><b>Angehängte Dokumente:</b> ${attachments.length}</p>`,
+        <p><b>Angehängte Dokumente:</b> ${attachments.length}</p>
+        ${
+          links.length
+            ? `<p><b>Große Dokumente zum Herunterladen</b> (Links ${LINK_DAYS} Tage gültig, bitte rechtzeitig speichern):</p><ul>${links
+                .map((l) => `<li><a href="${esc(l.url)}">${esc(l.label)}</a></li>`)
+                .join("")}</ul>`
+            : ""
+        }
+        ${
+          missingDocs.length
+            ? `<p><b>⚠ Nicht übermittelt (technischer Fehler):</b> ${esc(missingDocs.join(", "))}. Bitte beim Bewerber per E-Mail anfordern.</p>`
+            : ""
+        }`,
       attachments,
     });
   } catch {
-    // Email failed — do NOT delete the files, so nothing is lost and a retry
-    // can still reach them.
+    // The form shows an error and uploads everything afresh on retry.
+    await cleanUp(docs.map((doc) => doc.path));
     return NextResponse.json(
       { ok: false, errors: ["Senden fehlgeschlagen. Bitte versuchen Sie es später erneut."] },
       { status: 502 },
     );
   }
 
-  // ── Email sent: delete the temporary files (DSGVO — not kept) ────────────
-  if (paths.length) {
-    const { error } = await supabase.storage.from(SUPABASE_BUCKET).remove(paths);
-    if (error) {
-      // The applicant's mail is already out; a cleanup failure must not turn
-      // a successful submission into an error. Log for manual pruning.
-      console.error("[apply] cleanup remove failed:", error.message, paths);
-    }
-  }
+  // ── Email sent: delete the attached files (DSGVO — not kept). Linked files
+  // stay until their link expires, then delete themselves. ─────────────────
+  await cleanUp(attachedPaths);
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, missingDocs });
 }

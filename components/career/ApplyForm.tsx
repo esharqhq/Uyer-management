@@ -12,6 +12,7 @@ import {
   LAENDER,
   APPLY_DOCS,
   DOC_MAX_BYTES,
+  DOC_MAX_MB,
   DOC_TYPES,
 } from "@/lib/schemas";
 import { Input } from "@/components/ui/Input";
@@ -21,18 +22,18 @@ import { FileUpload } from "@/components/ui/FileUpload";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
+import { site } from "@/content/site";
 
-const DOC_HINT = "PDF, JPG oder PNG · max. 10 MB";
+const DOC_HINT = `PDF, JPG oder PNG · max. ${DOC_MAX_MB} MB`;
 const DOC_ACCEPT = ".pdf,.jpg,.jpeg,.png";
 
-// Files are uploaded DIRECTLY from the browser to Supabase Storage via a
-// short-lived signed URL, so the file bytes never pass through the Vercel
+// Files are uploaded DIRECTLY from the browser to private Blob storage via
+// a short-lived presigned URL, so the file bytes never pass through the Vercel
 // function — this sidesteps the platform's ~4.5 MB request-body limit (413).
 type SignedUpload = {
   docKey: string;
   path: string;
   signedUrl: string;
-  token: string;
 };
 
 // Generate a v4-shaped UUID that works on older Samsung Internet / Android
@@ -76,7 +77,7 @@ const docFile = z
   .custom<FileList>()
   .refine(
     (fl) => !fl?.[0] || fl[0].size <= DOC_MAX_BYTES,
-    "Die Datei ist zu groß (max. 10 MB).",
+    `Die Datei ist zu groß (max. ${DOC_MAX_MB} MB).`,
   )
   .refine(
     (fl) => !fl?.[0] || DOC_TYPES.includes(fl[0].type),
@@ -171,6 +172,7 @@ export function ApplyForm() {
     "idle" | "uploading" | "sending" | "success" | "error"
   >("idle");
   const [serverErrors, setServerErrors] = useState<string[]>([]);
+  const [missingDocs, setMissingDocs] = useState<string[]>([]);
   const {
     register,
     handleSubmit,
@@ -221,7 +223,7 @@ export function ApplyForm() {
     } catch {
       /* not JSON */
     }
-    return text ? [`[Debug] HTTP ${res.status} ${res.statusText}: ${text}`] : null;
+    return null;
   };
 
   const onSubmit = async (data: ApplyFormInput) => {
@@ -244,69 +246,57 @@ export function ApplyForm() {
       return;
     }
 
-    // DEBUG INSTRUMENTATION — surface the real failure (thrown exception vs.
-    // non-2xx response) so we can still diagnose Samsung Internet / Android.
     try {
-      // Since every document is optional, an application may carry no files
-      // at all — then there is nothing to sign and nothing to upload.
-      let uploads: SignedUpload[] = [];
+      const uploads: { docKey: string; path: string }[] = [];
+      // Documents are optional, so a storage failure never blocks the
+      // application: it is sent anyway and names the missing documents.
+      const failedDocs: string[] = [];
 
       if (picked.length > 0) {
-        // ── 1. Ask our API for a signed upload URL per file ────────────────
+        // ── 1. Ask our API for a presigned upload URL per file ─────────────
         setStatus("uploading");
-        const urlRes = await fetch("/api/apply/upload-url", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            submissionId,
-            files: picked.map((p) => ({
-              docKey: p.docKey,
-              filename: p.file.name,
-              contentType: p.file.type,
-              size: p.file.size,
-            })),
-          }),
-        });
-        if (!urlRes.ok) {
-          setServerErrors(
-            (await readErrors(urlRes)) ?? [
-              `[Debug] HTTP ${urlRes.status} ${urlRes.statusText}`,
-            ],
-          );
-          setStatus("error");
-          return;
-        }
-        ({ uploads } = (await urlRes.json()) as { uploads: SignedUpload[] });
-        const uploadByKey = new Map(uploads.map((u) => [u.docKey, u]));
-
-        // ── 2. Upload each file DIRECTLY to Supabase Storage ───────────────
-        // Multipart PUT matches how supabase-js posts a Blob to a signed URL.
-        for (const { docKey, file } of picked) {
-          const target = uploadByKey.get(docKey);
-          if (!target) {
-            setServerErrors(["Der Upload konnte nicht vorbereitet werden. Bitte versuchen Sie es erneut."]);
+        let targets: SignedUpload[] = [];
+        try {
+          const urlRes = await fetch("/api/apply/upload-url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              submissionId,
+              files: picked.map((p) => ({
+                docKey: p.docKey,
+                filename: p.file.name,
+                contentType: p.file.type,
+                size: p.file.size,
+              })),
+            }),
+          });
+          if (urlRes.status === 400) {
+            // The applicant can fix this one (wrong file type, too large …).
+            setServerErrors((await readErrors(urlRes)) ?? []);
             setStatus("error");
             return;
           }
-          const form = new FormData();
-          form.append("cacheControl", "3600");
-          form.append("", file);
-          const putRes = await fetch(target.signedUrl, {
-            method: "PUT",
-            headers: { "x-upsert": "true" },
-            body: form,
-          });
-          if (!putRes.ok) {
-            const body = await putRes.text().catch(() => "");
-            console.error(
-              `[apply] storage upload failed: HTTP ${putRes.status}`,
-              body,
-            );
-            setServerErrors([
-              `Eine Datei konnte nicht hochgeladen werden. Bitte versuchen Sie es erneut. [Debug HTTP ${putRes.status}]`,
-            ]);
-            setStatus("error");
-            return;
+          if (!urlRes.ok) throw new Error(`HTTP ${urlRes.status}`);
+          targets = ((await urlRes.json()) as { uploads: SignedUpload[] }).uploads;
+        } catch (err) {
+          console.error("[apply] preparing the upload failed:", err);
+        }
+
+        // ── 2. Upload each file DIRECTLY to Blob storage ───────────────────
+        for (const { docKey, file } of picked) {
+          const target = targets.find((t) => t.docKey === docKey);
+          try {
+            if (!target) throw new Error("no upload URL");
+            const putRes = await fetch(target.signedUrl, {
+              method: "PUT",
+              headers: { "Content-Type": file.type },
+              body: file,
+            });
+            if (!putRes.ok) throw new Error(`HTTP ${putRes.status}`);
+            uploads.push({ docKey, path: target.path });
+          } catch (err) {
+            console.error(`[apply] uploading ${docKey} failed:`, err);
+            failedDocs.push(docKey);
           }
         }
       }
@@ -331,38 +321,48 @@ export function ApplyForm() {
           berufserfahrung: data.berufserfahrung ?? "",
           consent: data.consent,
           submissionId,
-          uploads: uploads.map((u) => ({ docKey: u.docKey, path: u.path })),
+          uploads,
+          failedDocs,
         }),
       });
 
       if (res.ok) {
+        const result = (await res.json().catch(() => ({}))) as { missingDocs?: string[] };
+        setMissingDocs(result.missingDocs ?? []);
         setStatus("success");
         reset();
         return;
       }
 
       console.error(`[apply] request failed: HTTP ${res.status} ${res.statusText}`);
-      setServerErrors(
-        (await readErrors(res)) ?? [
-          `[Debug] HTTP ${res.status} ${res.statusText}`,
-        ],
-      );
+      setServerErrors((await readErrors(res)) ?? []);
       setStatus("error");
     } catch (err) {
       // A fetch itself threw — network error, or an exception before/around it.
-      const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
       console.error("[apply] submit threw:", err);
-      setServerErrors([`[Debug] ${message}`]);
       setStatus("error");
     }
   };
 
   if (status === "success") {
     return (
-      <p role="status" className="rounded-lg bg-green-600/15 p-5 font-body">
-        ✓ Vielen Dank für Ihre Bewerbung! Wir prüfen Ihre Unterlagen und melden
-        uns in Kürze bei Ihnen.
-      </p>
+      <div role="status" className="rounded-lg bg-green-600/15 p-5 font-body">
+        <p>
+          ✓ Vielen Dank für Ihre Bewerbung! Wir prüfen Ihre Unterlagen und
+          melden uns in Kürze bei Ihnen.
+        </p>
+        {missingDocs.length > 0 && (
+          <p className="mt-3">
+            Folgende Dokumente konnten leider nicht übermittelt werden:{" "}
+            <strong>{missingDocs.join(", ")}</strong>. Bitte senden Sie uns
+            diese per E-Mail an{" "}
+            <a href={`mailto:${site.email}`} className="underline">
+              {site.email}
+            </a>
+            .
+          </p>
+        )}
+      </div>
     );
   }
 

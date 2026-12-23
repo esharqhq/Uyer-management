@@ -4,8 +4,9 @@ export const ANREDE = ["Herr", "Frau", "Divers"] as const;
 
 export const LAENDER = ["Österreich", "Deutschland", "Schweiz"] as const;
 
-// Documents (Ausweis, Meldezettel, E-Card, Lebenslauf): PDF or photo, max 10 MB.
-export const DOC_MAX_BYTES = 10 * 1024 * 1024;
+// Documents (Ausweis, Meldezettel, E-Card, Lebenslauf): PDF or photo.
+export const DOC_MAX_MB = 25;
+export const DOC_MAX_BYTES = DOC_MAX_MB * 1024 * 1024;
 export const DOC_TYPES = ["application/pdf", "image/jpeg", "image/png"];
 
 const consent = z

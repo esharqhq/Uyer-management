@@ -1,17 +1,17 @@
 import { NextResponse } from "next/server";
-import { APPLY_DOCS, DOC_MAX_BYTES, DOC_TYPES } from "@/lib/schemas";
-import { getSupabaseAdmin, SUPABASE_BUCKET } from "@/lib/supabase-server";
+import { APPLY_DOCS, DOC_MAX_BYTES, DOC_MAX_MB, DOC_TYPES } from "@/lib/schemas";
+import { createUploadUrl } from "@/lib/doc-storage";
 
 const DOC_KEYS = new Set<string>(APPLY_DOCS.map((d) => d.key));
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Extensions Supabase Storage will accept for us, matched case-insensitively.
-const ALLOWED_EXT = new Set(["jpg", "jpeg", "png", "webp", "pdf"]);
+// Accepted file extensions, matched case-insensitively.
+const ALLOWED_EXT = new Set(["jpg", "jpeg", "png", "pdf"]);
 
-// Strictly sanitize a client filename into a Supabase-safe object name.
-// Phone-camera names carry spaces, umlauts, parentheses, Cyrillic, etc. — all
-// rejected by Storage — so we reduce the base to [a-z0-9-] and validate the
+// Strictly sanitize a client filename into a safe object name.
+// Phone-camera names carry spaces, umlauts, parentheses, Cyrillic, etc.,
+// so we reduce the base to [a-z0-9-] and validate the
 // extension against an allowlist. Returns null if the extension is not allowed.
 function sanitizeName(name: string): string | null {
   const base = name.split(/[\\/]/).pop() ?? "";
@@ -41,8 +41,8 @@ type FileReq = {
   size: number;
 };
 
-// Issues short-lived SIGNED UPLOAD URLs so the browser can PUT each file
-// straight to Supabase Storage — the bytes never touch this function, so
+// Issues short-lived PRESIGNED UPLOAD URLs so the browser can PUT each file
+// straight to private Blob storage — the bytes never touch this function, so
 // Vercel's ~4.5 MB body limit is never hit.
 export async function POST(req: Request) {
   let body: { submissionId?: string; files?: FileReq[] };
@@ -83,69 +83,43 @@ export async function POST(req: Request) {
     }
     if (typeof f.size !== "number" || f.size <= 0 || f.size > DOC_MAX_BYTES) {
       return NextResponse.json(
-        { ok: false, errors: ["Eine Datei ist zu groß (max. 10 MB)."] },
+        { ok: false, errors: [`Eine Datei ist zu groß (max. ${DOC_MAX_MB} MB).`] },
         { status: 400 },
       );
     }
   }
 
-  const supabase = getSupabaseAdmin();
-  const uploads: { docKey: string; path: string; signedUrl: string; token: string }[] = [];
-
+  const targets: { docKey: string; path: string; contentType: string }[] = [];
   for (const f of files) {
-    const sanitized = sanitizeName(f.filename);
+    const sanitized = sanitizeName(String(f.filename ?? ""));
     if (!sanitized) {
       return NextResponse.json(
-        { ok: false, errors: ["Bitte laden Sie die Dateien als PDF, JPG, PNG oder WEBP hoch."] },
+        { ok: false, errors: ["Bitte laden Sie die Dateien als PDF, JPG oder PNG hoch."] },
         { status: 400 },
       );
     }
-    const path = `${submissionId}/${f.docKey}-${sanitized}`;
-    // TEMP DIAGNOSTIC: raw submissionId + name vs. final path (no file bytes).
-    console.log("[apply:upload-url] received:", {
-      submissionId,
+    targets.push({
       docKey: f.docKey,
-      rawName: f.filename,
-      finalPath: path,
-    });
-    // TEMP DIAGNOSTIC: exact strings passed to Supabase, with quotes, so any
-    // leading slash / trailing whitespace / newline / hidden char is visible.
-    console.log("[apply:upload-url] EXACT path arg:", JSON.stringify(path));
-    console.log("[apply:upload-url] bucket:", JSON.stringify(SUPABASE_BUCKET));
-    console.log("[apply:upload-url] url:", JSON.stringify(process.env.SUPABASE_URL));
-    const { data, error } = await supabase.storage
-      .from(SUPABASE_BUCKET)
-      .createSignedUploadUrl(path);
-    if (error || !data) {
-      console.error("[apply] createSignedUploadUrl failed:", error?.message);
-      // TEMP DIAGNOSTIC: surface Supabase's own message + the project host to
-      // the client, so the failing knob (dead project / wrong bucket / bad key)
-      // is visible in the browser's Network → Response tab without Vercel logs.
-      const host = (() => {
-        try {
-          return new URL(process.env.SUPABASE_URL!.trim()).host;
-        } catch {
-          return "unparseable-SUPABASE_URL";
-        }
-      })();
-      return NextResponse.json(
-        {
-          ok: false,
-          errors: [
-            "Der Upload konnte nicht vorbereitet werden. Bitte versuchen Sie es erneut.",
-            `[Debug] supabase=${host} bucket=${SUPABASE_BUCKET} error=${error?.message ?? "no data returned"}`,
-          ],
-        },
-        { status: 502 },
-      );
-    }
-    uploads.push({
-      docKey: f.docKey,
-      path: data.path,
-      signedUrl: data.signedUrl,
-      token: data.token,
+      path: `${submissionId}/${f.docKey}-${sanitized}`,
+      contentType: f.contentType,
     });
   }
 
-  return NextResponse.json({ ok: true, uploads });
+  try {
+    const uploads = await Promise.all(
+      targets.map(async ({ docKey, path, contentType }) => ({
+        docKey,
+        path,
+        signedUrl: await createUploadUrl(path, contentType),
+      })),
+    );
+    return NextResponse.json({ ok: true, uploads });
+  } catch (err) {
+    // The form reacts to a 5xx by sending the application without documents.
+    console.error("[apply] creating upload URLs failed:", err);
+    return NextResponse.json(
+      { ok: false, errors: ["Der Upload konnte nicht vorbereitet werden."] },
+      { status: 502 },
+    );
+  }
 }
